@@ -11,6 +11,8 @@ from .scenario import Scenario
 
 app = Flask(__name__)
 
+# 引擎自身用 RLock 保证每次步进/送帧/补交原子完成；这里显式开启多线程，
+# 便于在两个浏览器页面同时操作来演练交错场景。
 engine = Engine()
 scenario: Scenario | None = None
 
@@ -41,10 +43,10 @@ def api_status():
 def api_reset():
     global scenario
     data = request.get_json(silent=True) or {}
-    if "threshold" in data:
-        engine.threshold = float(data["threshold"])
-    if "max_step" in data:
-        engine.max_step = max(1, int(data["max_step"]))
+    engine.configure(
+        threshold=float(data["threshold"]) if "threshold" in data else None,
+        max_step=int(data["max_step"]) if "max_step" in data else None,
+    )
     engine.reset()
     scenario = None
     return ok(engine.status())
@@ -55,10 +57,10 @@ def api_load_sample():
     """载入样例：重置引擎并准备确定性样例场景。"""
     global scenario
     data = request.get_json(silent=True) or {}
-    if "threshold" in data:
-        engine.threshold = float(data["threshold"])
-    if "max_step" in data:
-        engine.max_step = max(1, int(data["max_step"]))
+    engine.configure(
+        threshold=float(data["threshold"]) if "threshold" in data else None,
+        max_step=int(data["max_step"]) if "max_step" in data else None,
+    )
     engine.reset()
     scenario = Scenario()
     return ok(engine.status(), scenario=_scenario_info())
@@ -111,12 +113,10 @@ def api_config():
     """设置每步最多补算帧数 / 门限。"""
     data = request.get_json(silent=True) or {}
     try:
-        if "max_step" in data:
-            engine.max_step = max(1, int(data["max_step"]))
-        if "threshold" in data:
-            engine.threshold = float(data["threshold"])
-            # 门限变化只影响后续判定口径，这里同步重标已提交告警标志
-            engine.alert_flags = [s > engine.threshold for s in engine.scores]
+        engine.configure(
+            threshold=float(data["threshold"]) if "threshold" in data else None,
+            max_step=int(data["max_step"]) if "max_step" in data else None,
+        )
     except (ValueError, TypeError) as e:
         return fail(e)
     return ok(engine.status())
@@ -125,7 +125,7 @@ def api_config():
 @app.post("/api/fail_next")
 def api_fail_next():
     """注入：下一步补算失败（保留旧结果，可重试）。"""
-    engine.fail_next = True
+    engine.request_failure()
     return ok(fail_next=engine.fail_next)
 
 
@@ -151,4 +151,4 @@ def _scenario_info():
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=8000)
+    app.run(host="0.0.0.0", port=8000, threaded=True)

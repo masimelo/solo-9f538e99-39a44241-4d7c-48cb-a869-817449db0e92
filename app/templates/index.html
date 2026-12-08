@@ -64,9 +64,14 @@
       </div>
       <div style="margin-top:6px">
         <button id="btnStep">推进一步</button>
+        <button class="ghost" id="btnPause">暂停补算</button>
         <button class="danger" id="btnFail">模拟下一步失败</button>
         <button class="ghost" id="btnVerify">从头校验</button>
       </div>
+      <div style="margin-top:6px">
+        <button id="btnDemo">一键演示：暂停/恢复 + 两种交错</button>
+      </div>
+      <div class="msg" id="pauseMsg"></div>
       <div class="msg" id="msg"></div>
     </section>
 
@@ -102,7 +107,23 @@
     </section>
 
     <section>
-      <h2>⑤ 帧序列（已提交视图）</h2>
+      <h2>⑤ 每步补算账目（作废步也计入原上限）</h2>
+      <div style="font-size:13px;margin-bottom:6px">
+        本轮补算累计作废：<b id="voidedTotal">0</b> 帧；
+        状态图例：<span class="pill cur">active 已入账待发布</span>
+        <span class="pill add">committed 已随追齐发布</span>
+        <span class="pill del">voided 作废（计入原步上限）</span>
+      </div>
+      <div class="frames-wrap" style="max-height:150px">
+        <table id="stepTable">
+          <thead><tr><th>步序</th><th>本步实际补算帧数</th><th>帧号</th><th>状态</th><th>说明</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section>
+      <h2>⑥ 帧序列（已发布视图）</h2>
       <div class="frames-wrap">
         <table id="frameTable">
           <thead><tr><th>帧号</th><th>状态</th><th>分数</th><th>告警</th></tr></thead>
@@ -147,10 +168,18 @@ function render(st) {
     <span>样例进度</span><b>${st.scenario ? st.scenario.sent + " / " + st.scenario.total + (st.scenario.exhausted ? "（送完）" : "") : "未载入"}</b>
     <span>漏帧（未补）</span><b class="mono">${fmtList(st.missing)}</b>
     <span>待生效补交</span><b class="mono">${fmtList(st.pending)}</b>
-    <span>补算进度</span><b>${sess ? `游标 ${sess.cursor} / 目标 ${sess.target}（起点 ${sess.start}，已补 ${sess.recomputed} 帧）` : "无进行中补算"}</b>
+    <span>补算进度</span><b>${sess ? `游标 ${sess.cursor} / 目标 ${sess.target}（起点 ${sess.start}，有效影子 ${sess.recomputed} 帧，本轮作废 ${sess.campaign_voided} 帧）` : "无进行中补算"}</b>
+    <span>每步补算账目</span><b>${(st.step_log || []).length} 步；累计作废 <span style="color:var(--bad)">${st.voided_total || 0}</span> 帧（计入原步上限）</b>
     <span>历史隐状态缓存</span><b class="mono">${st.cache_bytes} 字节（${st.frame_count} 帧 × ${st.hidden} 维 × 8B）</b>
     <span>补算影子缓存</span><b class="mono">${st.shadow_bytes} 字节</b>
     <span>失败注入</span><b>${st.fail_next ? "⚠ 下一步将失败" : "未注入"}</b>`;
+  $("voidedTotal").textContent = st.voided_total || 0;
+  document.querySelector("#stepTable tbody").innerHTML = (st.step_log || []).map(e => {
+    const cls = e.status === "voided" ? "del" : (e.status === "committed" ? "add" : "cur");
+    const label = e.status === "voided" ? "voided 作废" : (e.status === "committed" ? "committed 已发布" : "active 待发布");
+    return `<tr><td>${e.seq}</td><td>${e.count}</td><td class="mono">${fmtList(e.frames)}</td>` +
+           `<td><span class="pill ${cls}">${label}</span></td><td>${e.note || "—"}</td></tr>`;
+  }).join("");
   $("curAlerts").innerHTML = st.alerts.length
     ? st.alerts.map(i => `<span class="pill cur">${i}</span>`).join("") : "（无）";
   const commits = st.commits || [];
@@ -193,12 +222,33 @@ $("btnConfig").onclick = () => run(async () => {
   say($("msg"), "设置已应用。");
   return st;
 });
+// 暂停态：暂停期间“推进一步”被页面拦下，但送帧/补交照常可用，
+// 对应“单步推理暂停时，送帧和补交仍可完成”。
+let paused = false;
+function setPaused(v) {
+  paused = v;
+  $("btnPause").textContent = paused ? "恢复补算" : "暂停补算";
+  $("btnPause").className = paused ? "danger" : "ghost";
+  say($("pauseMsg"), paused
+    ? "补算已暂停：此期间可继续送帧、补交实测值（新帧按已发布序列判分）；点“恢复补算”再推进。"
+    : "补算已恢复，可继续“推进一步”。", paused);
+}
+$("btnPause").onclick = () => setPaused(!paused);
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
 $("btnStep").onclick = () => run(async () => {
+  if (paused) {
+    say($("msg"), "补算处于暂停态：本步未执行。先点“恢复补算”，或在此期间送帧/补交。", true);
+    return api("/api/status");
+  }
   const st = await api("/api/step", "POST");
   if (st.commit) {
-    say($("msg"), `补算追齐并提交：实际补算 ${st.commit.recomputed} 帧，新增 ${st.commit.added.length} 条、撤回 ${st.commit.retracted.length} 条告警。`);
+    say($("msg"), `补算追齐并发布：有效补算 ${st.commit.recomputed} 帧（本轮另作废 ${st.commit.voided_frames || 0} 帧，计入原上限），新增 ${st.commit.added.length} 条、撤回 ${st.commit.retracted.length} 条告警。`);
   } else if (st.done) {
     say($("msg"), st.message || "没有待补算的帧。");
+  } else if (st.deferred) {
+    say($("msg"), st.message || `本步补算 ${st.recomputed} 帧已入账；追齐前有新帧/新实测值，发布延后（游标 ${st.cursor}/${st.target}）。`, true);
   } else {
     say($("msg"), `本步补算 ${st.recomputed} 帧，游标 ${st.cursor}/${st.target}。`);
   }
@@ -235,6 +285,98 @@ $("btnBackfill").onclick = () => run(async () => {
   say($("bfMsg"), `帧 ${idx} 实测值已登记（待生效），点“推进一步”开始补算。`);
   return st;
 }, $("bfMsg"));
+
+// 一键演示：暂停/恢复一次补算，并依次演练两种竞态交错（全程不刷新页面）
+$("btnDemo").onclick = async () => {
+  const log = [];
+  const note = t => { log.push(t); say($("msg"), "演示：" + t); };
+  try {
+    setPaused(false);
+    await api("/api/load_sample", "POST", { threshold: 0.75, max_step: 2 });
+    note("已重置并载入样例（每步上限 2 帧）");
+    for (let k = 0; k < 3; k++) {                        // 送入 0..23（漏帧 19、20）
+      render(await api("/api/ingest_batch", "POST"));
+    }
+    note("已送入 24 帧，漏帧 19、20 以零向量判分并挂出告警");
+    await sleep(500);
+    for (const i of [19, 20]) {
+      const t = await api("/api/truth/" + i);
+      render(await api("/api/backfill", "POST", { index: i, values: t.values }));
+    }
+    note("帧 19、20 实测值已登记（待生效，分数/告警暂不变）");
+    await sleep(500);
+
+    // —— 暂停/恢复 + 暂停期间送帧、补交 ——
+    render(await api("/api/step", "POST"));             // 19->21
+    note("推进一步（补算 19、20 两帧）后暂停这次补算");
+    setPaused(true);
+    await sleep(400);
+    $("btnStep").click();                               // 暂停态步进应被页面拦下
+    await sleep(200);
+    let st = await api("/api/ingest_batch", "POST");    // 24..31：暂停期间照常收帧
+    note("暂停期间送入 24..31 成功：新帧沿用已发布序列判分，追齐目标自动延伸");
+    render(st);
+    await sleep(400);
+    st = await api("/api/ingest_batch", "POST");        // 32..39（漏帧 35）
+    render(st);
+    const t35 = await api("/api/truth/35");
+    st = await api("/api/backfill", "POST", { index: 35, values: t35.values });
+    note("暂停期间补交帧 35 成功：实测值保留、不立即改分");
+    render(st);
+    setPaused(false);                                   // 恢复补算
+    await sleep(400);
+
+    // 逐步推进到追齐当前 40 帧的临界（起点 19，每步 2 帧）
+    for (;;) {
+      st = await api("/api/step", "POST");
+      render(st);
+      if (st.done || st.session == null) break;
+      if (st.cursor >= st.target - 2) break;            // 停在临界前一步
+      await sleep(100);
+    }
+    // —— 交错一（竞态1）：最后一步追齐前，另一页送入新帧 ——
+    st = await api("/api/ingest_batch", "POST");        // 40..47（漏帧 42、43）
+    note("交错一：补算即将追齐 40 帧时，另一页送入 40..47");
+    render(st);
+    st = await api("/api/step", "POST");
+    render(st);
+    if (st.deferred && !st.committed) {
+      note(`交错一结果：本步 ${st.recomputed} 帧照常入账，但追齐临界有新帧，发布延后（旧实现此处报 500），游标 ${st.cursor}/${st.target}`);
+    } else {
+      note(`交错一结果：本步未发布（committed=${st.committed}），继续追齐新目标 ${st.target}`);
+    }
+    await sleep(400);
+
+    // —— 交错二（竞态2）：影子已取用零向量的漏帧 42，发布前补交实测值 ——
+    // 先推进让影子链扫过 42（此时 42 仍是零向量）
+    for (let k = 0; k < 4 && !(st.done); k++) {
+      st = await api("/api/step", "POST");
+      render(st);
+      if (st.session && st.session.cursor > 42) break;
+      await sleep(100);
+    }
+    const t42 = await api("/api/truth/42");
+    st = await api("/api/backfill", "POST", { index: 42, values: t42.values });
+    note("交错二：帧 42 在零向量结果被影子取用后才补交 → 过时结果作废、不发布，回退留待下一步");
+    render(st);
+    await sleep(400);
+    const t43 = await api("/api/truth/43");
+    render(await api("/api/backfill", "POST", { index: 43, values: t43.values }));
+
+    // 追齐全部 48 帧才一次性发布新分数与告警
+    for (let k = 0; k < 80; k++) {
+      st = await api("/api/step", "POST");
+      render(st);
+      if (st.done) break;
+      await sleep(100);
+    }
+    const v = await api("/api/verify");
+    note(`追齐发布完成：校验 match=${v.match}（隐状态偏差 ${v.max_state_diff.toExponential(1)}，分数偏差 ${v.max_score_diff.toExponential(1)}），作废帧已计入原步上限`);
+    say($("msg"), "演示完成 ✔ " + log.join("；"), false);
+  } catch (e) {
+    say($("msg"), "演示失败：" + e.message, true);
+  }
+};
 
 render(null);
 api("/api/status").then(render).catch(() => {});

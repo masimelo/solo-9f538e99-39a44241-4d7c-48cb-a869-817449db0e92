@@ -1,4 +1,11 @@
-"""引擎与接口自测：漏帧零向量判分、逐帧补交、限步补算、失败重试、从头一致性。"""
+"""引擎与接口自测：漏帧零向量判分、逐帧补交、限步补算、失败重试、从头一致性。
+
+并含两处竞态的回归测试：
+1. 最后一步追齐瞬间另一页送入新帧：不得报错，发布延后到下一步追齐；
+2. 影子已取用的漏帧在发布前补交：过时结果不得发布，回退重算且作废计账。
+"""
+import threading
+
 import numpy as np
 import pytest
 
@@ -125,12 +132,23 @@ def test_late_backfill_before_cursor_restarts_session():
     eng = make_engine(max_step=2)
     feed_all(eng)
     eng.backfill(43, true_value(43))
-    eng.step()  # 游标越过 42
+    r = eng.step()  # 游标越过 42
     assert eng.session["cursor"] > 42
-    eng.backfill(42, true_value(42))  # 补交帧落在游标之前 → 会话回退
+    # 本步实际补算 2 帧且入账
+    assert r["recomputed"] == 2 and eng.status()["step_log"][-1]["count"] == 2
+    out = eng.backfill(42, true_value(42))  # 补交帧落在游标之前 → 会话回退
+    assert out["rolled_back"] is True
     assert eng.session["cursor"] == 42
+    # 作废的步进仍在账目里，状态标 voided，帧数计入原上限（不退还）
+    log = eng.status()["step_log"]
+    assert log[0]["status"] == "voided" and log[0]["count"] == 2
+    assert eng.status()["voided_total"] == 2
     drain(eng)
     assert eng.verify()["match"]
+    commit = eng.commits[-1]
+    assert commit["voided_frames"] == 2
+    # 步进账目不丢：有效帧数 + 作废帧数 = 各步 count 之和
+    assert sum(s["count"] for s in commit["steps"]) == commit["recomputed"] + 2
 
 
 def test_simulated_failure_keeps_old_results_and_retry():
@@ -221,3 +239,179 @@ def test_flask_backfill_rejects_non_missing(client):
     client.post("/api/ingest_batch", json={})
     resp = client.post("/api/backfill", json={"index": 0, "values": [0, 0, 0, 0]})
     assert resp.status_code == 400
+
+
+# ------------------------------------------------------------ 竞态回归
+def test_ingest_at_catchup_boundary_defers_commit_instead_of_error():
+    """竞态1（确定性）：最后一步追齐前新帧到达 → 延后发布，不报错，下一步追齐才提交。"""
+    eng = make_engine(max_step=2)
+    sc = Scenario()
+    for _ in range(3):
+        eng.ingest_batch(sc.next_batch())          # 0..23，漏帧 19、20
+    eng.backfill(19, true_value(19))
+    eng.backfill(20, true_value(20))
+    eng.step()
+    r = eng.step()                                  # cursor=23，再一步本应追齐 24
+    assert r["cursor"] == 23 and not r["done"]
+
+    # 另一页在临界步进前先送入新帧（锁保证两种顺序都安全；先送帧这种顺序旧码必崩）
+    eng.ingest_batch(sc.next_batch())               # 24..31
+    r = eng.step()
+    assert r["ok"] and r["committed"] is False and r["deferred"] is True
+    assert r["target"] == 32 and r["cursor"] == 25  # 本步补算仍计入上限
+    assert eng.session is not None                  # 补算留待下一步，没有悬崩
+    # 步进账目记录了延后原因
+    assert "延后" in eng.status()["step_log"][-1]["note"]
+
+    drain(eng)
+    st = eng.status()
+    assert eng.verify()["match"]
+    assert st["frame_count"] == 32 and st["missing"] == [] and st["pending"] == []
+
+
+def test_concurrent_step_and_ingest_never_raises():
+    """竞态1（并发压测）：步进线程与送帧线程并发 300 轮，无异常、状态可校验。"""
+    for _ in range(300):
+        eng = make_engine(max_step=2)
+        sc = Scenario()
+        for _ in range(3):
+            eng.ingest_batch(sc.next_batch())
+        eng.backfill(19, true_value(19))
+        eng.backfill(20, true_value(20))
+        errors = []
+
+        def worker_step():
+            try:
+                for _ in range(80):
+                    r = eng.step()
+                    if not r["ok"] or r["done"]:
+                        return
+            except Exception as ex:  # 旧实现这里会抛 KeyError
+                errors.append(repr(ex))
+
+        def worker_ingest():
+            try:
+                for _ in range(3):
+                    eng.ingest_batch(sc.next_batch())
+            except Exception as ex:
+                errors.append(repr(ex))
+
+        t1 = threading.Thread(target=worker_step)
+        t2 = threading.Thread(target=worker_ingest)
+        t1.start(); t2.start(); t1.join(); t2.join()
+        drain(eng)
+        assert not errors
+        st = eng.status()
+        assert st["frame_count"] == 48 and st["pending"] == []
+        assert eng.verify()["match"]
+        assert st["missing"] == [35, 42, 43]  # 只补交了 19、20
+
+
+def test_backfill_after_frame_consumed_does_not_publish_stale_results():
+    """竞态2（确定性）：影子已取用零向量的漏帧，发布前补交 → 过时结果作废、不发布。"""
+    eng = make_engine(max_step=2)
+    sc = Scenario()
+    for _ in range(3):
+        eng.ingest_batch(sc.next_batch())      # 0..23
+    eng.backfill(19, true_value(19))           # 只补 19，帧 20 仍缺
+    r = eng.step()                             # 19->21：帧 20 的零向量结果已入影子
+    assert r["recomputed"] == 2
+    out = eng.backfill(20, true_value(20))     # 发布前补交已取用帧
+    assert out["rolled_back"] is True and out["cursor"] == 19
+    assert eng.session is not None             # 未发布，受影响补算留待下一步
+    # 已收帧与实测值都保留
+    assert eng.status()["frame_count"] == 24
+    assert set(eng.pending) == {19, 20}
+    # 已发布视图仍是旧（零向量）分数与旧告警，错误告警没有被"洗"成已更正
+    assert eng.missing[20] is True
+    log = eng.status()["step_log"]
+    assert log[0]["status"] == "voided" and log[0]["count"] == 2
+
+    drain(eng)                                 # 下一步起重算追齐
+    st = eng.status()
+    assert st["missing"] == [] and st["pending"] == []
+    assert eng.verify()["match"]               # 最终与更正序列从头推理一致
+    # 提交摘要里帧 20 必须来自实测值（corrected 含 20）
+    assert 20 in eng.commits[-1]["corrected"]
+
+
+def test_concurrent_step_and_backfill_never_publishes_stale():
+    """竞态2（并发压测）：步进与补交同时发生，补交绝不被丢、过时结果绝不发布。"""
+    for _ in range(300):
+        eng = make_engine(max_step=20)
+        sc = Scenario()
+        for _ in range(3):
+            eng.ingest_batch(sc.next_batch())
+        eng.backfill(19, true_value(19))
+        errors = []
+
+        def do_step():
+            try:
+                eng.step()
+            except Exception as ex:
+                errors.append(repr(ex))
+
+        def do_backfill():
+            try:
+                eng.backfill(20, true_value(20))
+            except Exception as ex:
+                errors.append(repr(ex))
+
+        t1 = threading.Thread(target=do_step)
+        t2 = threading.Thread(target=do_backfill)
+        t1.start(); t2.start(); t1.join(); t2.join()
+        assert not errors
+        drain(eng)
+        st = eng.status()
+        # 旧实现：补交可能被提交跳过，pending 残留且 missing 仍挂 True
+        assert st["pending"] == [] and st["missing"] == []
+        assert 20 in eng.commits[-1]["corrected"]
+        assert eng.verify()["match"]
+
+
+def test_ingest_while_paused_uses_published_sequence_and_counts_steps():
+    """单步推理暂停：送帧/补交照常完成；新帧按已发布序列判分；每步实际补算帧数可查。"""
+    eng = make_engine(max_step=2)
+    sc = Scenario()
+    for _ in range(3):
+        eng.ingest_batch(sc.next_batch())      # 0..23
+    eng.backfill(19, true_value(19))
+    eng.backfill(20, true_value(20))
+    eng.step()                                 # 推进一步后暂停
+    h_tail = eng.states[23].copy()             # 已发布尾隐状态
+
+    ingested = eng.ingest_batch(sc.next_batch())   # 暂停期间送 24..31
+    _, expect_score = eng.rnn.step(h_tail, eng.values[24])
+    assert ingested[0]["score"] == pytest.approx(expect_score, abs=1e-15)
+    assert eng.scores[24] == pytest.approx(expect_score, abs=1e-15)
+
+    eng.ingest_batch(sc.next_batch())          # 32..39，漏帧 35
+    rb = eng.backfill(35, true_value(35))      # 暂停期间补交，不报错
+    assert rb["index"] == 35
+
+    results = drain(eng)
+    st = eng.status()
+    assert st["frame_count"] == 40 and st["missing"] == []
+    assert eng.verify()["match"]
+    # 页面可见的每步记录：每步 count 不超过步限，且总和等于有效+作废帧数
+    for r in results[:-1]:
+        assert r["recomputed"] <= 2
+    commit = eng.commits[-1]
+    assert sum(s["count"] for s in commit["steps"]) == (
+        commit["recomputed"] + commit["voided_frames"]
+    )
+
+
+def test_voided_frames_are_charged_against_step_budget():
+    """作废的计算计入原上限：回退后下一步仍只补 max_step 帧，预算不退还。"""
+    eng = make_engine(max_step=2)
+    sc = Scenario()
+    for _ in range(3):
+        eng.ingest_batch(sc.next_batch())
+    eng.backfill(19, true_value(19))
+    eng.step()                                 # 19、20 两帧已算（20 用零向量）
+    eng.backfill(20, true_value(20))           # 作废这 2 帧
+    assert eng.status()["voided_total"] == 2
+    r = eng.step()                             # 重算仍受每步 2 帧限制
+    assert r["recomputed"] == 2 and r["voided"] == 0
+    assert r["cursor"] == 21
